@@ -1,6 +1,6 @@
-# Claude Code Skills
+# Claude Code and Codex Skills
 
-本仓库存放自定义 Claude Code Skills，通过 symlink 同步到 `~/.claude/skills/`。
+本仓库存放自定义  Skills
 
 ## 快速开始
 
