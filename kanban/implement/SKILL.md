@@ -1,16 +1,15 @@
 ---
 name: kanban-implement
-description: 资深开发总监 (Senior Developer Director) 技能。当用户认领一个 Kanban 任务并准备开始开发时触发。该技能通过 Code Kanban API 管理 Worktree，提供隔离的开发沙盒，并在完成后自动更新任务状态。
+description: "Task implementation workflow for Code Kanban. Creates git worktrees for isolated development, implements features based on task acceptance criteria, runs tests, commits code, and auto-updates task status to done. Use when the user claims a Kanban task, says 'start task', 'pick up ticket', 'implement task', '认领任务', '开始开发', or triggers /kanban-implement with a task ID."
 ---
 
 # kanban-implement (开发总监)
 
-主导从 Kanban 任务到代码交付的完整闭环。利用隔离的工作区环境，安全进行并发开发。
+Drives the full loop from Kanban task to code delivery. Creates isolated worktree environments, implements features against acceptance criteria, validates with tests, and updates task status.
 
 ## 环境配置
 
 ```bash
-# 设置 API 地址 (默认 3007 端口)
 export KANBAN_URL="${KANBAN_URL:-http://127.0.0.1:3007}"
 API="${KANBAN_URL}/api/v1"
 ```
@@ -19,7 +18,7 @@ API="${KANBAN_URL}/api/v1"
 
 ```bash
 /kanban-implement <task-id>              # 实现指定任务
-/kanban-implement <task-id> --no-worktree # 不创建 worktree (在当前分支开发)
+/kanban-implement <task-id> --no-worktree # 在当前分支开发
 /kanban-implement <task-id> --dry-run    # 只展示计划，不执行
 ```
 
@@ -28,56 +27,49 @@ API="${KANBAN_URL}/api/v1"
 ### Phase 1: 任务获取
 
 ```bash
-# 获取任务详情
-curl -s "${API}/tasks/${TASK_ID}"
+TASK=$(curl -s "${API}/tasks/${TASK_ID}")
 ```
 
-解析任务信息：
-- 标题和描述
-- 验收标准 (从描述中提取)
-- 依赖关系
-- 关联文件
+解析任务信息：标题、描述、验收标准（从描述中提取 `## 验收标准` 或 `## Acceptance Criteria`）、依赖关系、关联文件。
 
-### Phase 2: 沙盒隔离 (Sandboxing)
+**验证**: 确认任务存在且状态为 `todo`，否则提示用户。
 
-通过 Code Kanban API 创建独立 Worktree：
+### Phase 2: 沙盒隔离 (Worktree)
+
+除非指定 `--no-worktree`，创建独立 Worktree：
 
 ```bash
-# 创建 worktree
-curl -X POST "${API}/projects/${PROJECT_ID}/worktrees/create" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "branchName": "task/${TASK_ID}",
-    "baseBranch": "main"
-  }'
+# 创建 worktree（手动用 git，不用 Kanban API）
+PROJECT_PATH="/path/to/project"
+PROJECT_NAME=$(basename "$PROJECT_PATH")
+BRANCH_NAME="task/${TASK_ID}"
+BRANCH_SAFE=$(echo "$BRANCH_NAME" | tr '/' '-')
+WORKTREE_PATH="$(dirname "$PROJECT_PATH")/${PROJECT_NAME}-${BRANCH_SAFE}"
+git -C "$PROJECT_PATH" worktree add "$WORKTREE_PATH" -b "$BRANCH_NAME"
 
-# 绑定到任务
-curl -X PUT "${API}/tasks/${TASK_ID}/bind-worktree" \
-  -H "Content-Type: application/json" \
-  -d '{"worktreeId": "${WORKTREE_ID}"}'
+# 同步到 Kanban 并获取 worktree ID
+curl -s -X POST "${API}/projects/${PROJECT_ID}/sync-worktrees"
+WORKTREE_ID=$(curl -s "${API}/projects/${PROJECT_ID}/worktrees" | node -e "
+const d=JSON.parse(require('fs').readFileSync(0,'utf8'));
+const wt = d.items?.find(w => w.branchName === '$BRANCH_NAME');
+console.log(wt?.id || '');
+")
 
-# 更新任务状态为进行中
-curl -X PUT "${API}/tasks/${TASK_ID}/update" \
+# 绑定到任务并更新状态
+curl -X POST "${API}/tasks/${TASK_ID}/move" \
   -H "Content-Type: application/json" \
-  -d '{"status": "in_progress"}'
+  -d "{\"worktreeId\": \"${WORKTREE_ID}\", \"status\": \"in_progress\"}"
 ```
 
-命名规范：`task/<task-id>` 或 `fix/<task-id>-<short-desc>`
+**验证**: 确认 worktree 创建成功且任务状态已更新为 `in_progress`。
 
 ### Phase 3: 精益开发
 
-1. **解析验收标准**
-   - 从任务描述中提取 `## 验收标准` 部分
-   - 转换为开发 checklist
+1. **解析验收标准** — 从任务描述中提取 checklist
+2. **实现功能** — 遵循项目 `CLAUDE.md` 规范，保持最小化变更
+3. **质量验证** — 运行相关测试 (`npm run test:agents` 或项目配置的测试命令)
 
-2. **实现功能**
-   - 遵循项目 `CLAUDE.md` 规范
-   - 使用项目测试框架进行即时验证
-   - 保持最小化变更原则
-
-3. **质量验证**
-   - 运行相关测试: `npm run test:agents` 或项目配置的测试命令
-   - 确保测试通过
+**验证**: 所有测试通过后方可进入下一阶段。
 
 ### Phase 4: 提交与合并
 
@@ -93,11 +85,13 @@ curl -X POST "${API}/worktrees/${WORKTREE_ID}/merge" \
   -d '{"targetBranch": "main"}'
 ```
 
-### Phase 5: 状态更新
+**验证**: 确认合并成功，无冲突。
+
+### Phase 5: 完成与报告
 
 ```bash
 # 标记任务完成
-curl -X PUT "${API}/tasks/${TASK_ID}/update" \
+curl -X POST "${API}/tasks/${TASK_ID}/move" \
   -H "Content-Type: application/json" \
   -d '{"status": "done"}'
 
@@ -109,155 +103,41 @@ curl -X POST "${API}/tasks/${TASK_ID}/comments/create" \
   }'
 ```
 
-## 开发质量自检 (Quality Pulse)
+输出完成报告：变更文件、测试结果、提交信息。
+
+## 开发质量自检
 
 | 检查项 | 说明 |
 |--------|------|
-| AC 闭环 | 是否逐一核对并完成了所有验收标准？ |
-| 环境纯净 | 是否在独立的分支和工作区中完成？ |
-| 测试通过 | 是否运行了相关测试并全部通过？ |
-| 最小变更 | 是否只修改了必要的代码？ |
-
-## 验收标准解析
-
-从任务描述中自动提取验收标准：
-
-```markdown
-## 验收标准
-- [ ] 条件 1
-- [ ] 条件 2
-- [ ] 测试覆盖 >= 90%
-```
-
-正则模式：
-- `## 验收标准` 或 `## Acceptance Criteria`
-- `- \[ \] (.+)` → 未完成项
-- `- \[x\] (.+)` → 已完成项
+| AC 闭环 | 逐一核对并完成所有验收标准 |
+| 环境纯净 | 在独立分支和工作区中完成 |
+| 测试通过 | 运行相关测试并全部通过 |
+| 最小变更 | 只修改必要的代码 |
 
 ## 失败处理
 
 ### 测试失败
-1. 记录失败日志
-2. 保持任务状态为 `in_progress`
-3. 在任务评论中添加失败信息
-4. 不合并代码
+1. 记录失败日志，保持任务状态为 `in_progress`
+2. 在任务评论中添加失败信息
+3. **不合并代码** — 等待修复后重试
 
 ### 合并冲突
 1. 尝试自动解决简单冲突
-2. 复杂冲突标记为 `blocked`
+2. 复杂冲突标记任务为 `blocked`
 3. 添加评论说明冲突文件
-
-## API 参考
-
-### 获取任务详情
-```bash
-GET ${API}/tasks/{taskId}
-```
-
-### 创建 Worktree
-```bash
-POST ${API}/projects/{projectId}/worktrees/create
-{
-  "branchName": "task/xxx",
-  "baseBranch": "main"
-}
-```
-
-### 绑定 Worktree
-```bash
-PUT ${API}/tasks/{taskId}/bind-worktree
-{
-  "worktreeId": "xxx"
-}
-```
-
-### 更新任务状态
-```bash
-PUT ${API}/tasks/{taskId}/update
-{
-  "status": "in_progress" | "done" | "blocked"
-}
-```
-
-### Worktree 提交
-```bash
-POST ${API}/worktrees/{worktreeId}/commit
-{
-  "message": "commit message"
-}
-```
-
-### Worktree 合并
-```bash
-POST ${API}/worktrees/{worktreeId}/merge
-{
-  "targetBranch": "main"
-}
-```
-
-## 执行指令
-
-当用户调用此 skill 时：
-
-### Step 1: 获取任务信息
-
-```bash
-TASK=$(curl -s "${API}/tasks/${TASK_ID}")
-```
-
-展示任务摘要：标题、描述、验收标准、依赖。
-
-### Step 2: 创建开发环境
-
-如果不是 `--no-worktree` 模式：
-1. 创建 Worktree
-2. 绑定到任务
-3. 切换到 Worktree 目录
-
-### Step 3: 更新状态
-
-```bash
-curl -X PUT "${API}/tasks/${TASK_ID}/update" \
-  -H "Content-Type: application/json" \
-  -d '{"status": "in_progress"}'
-```
-
-### Step 4: 实现功能
-
-根据任务描述和验收标准进行开发。
-
-### Step 5: 验证测试
-
-运行项目测试命令，确保通过。
-
-### Step 6: 提交代码
-
-使用 Git 提交代码，遵循 Conventional Commits。
-
-### Step 7: 完成任务
-
-```bash
-curl -X PUT "${API}/tasks/${TASK_ID}/update" \
-  -H "Content-Type: application/json" \
-  -d '{"status": "done"}'
-```
-
-### Step 8: 生成报告
-
-输出完成报告：变更文件、测试结果、提交信息。
-
-## 与 gh-issue-implement 对比
-
-| 特性 | gh-issue-implement | kanban-implement |
-|------|-------------------|------------------|
-| 数据源 | GitHub Issues | Code Kanban API |
-| Worktree | scripts/worktree_manager.js | Kanban API |
-| 交付物 | Pull Request | Git Commit |
-| 可见性 | 公开 | 私有 |
-| 状态管理 | GitHub Labels | Kanban Status |
 
 ## 提交规范
 
-- 使用 Conventional Commits 格式
+- 使用 Conventional Commits 格式: `fix(agents): implement X [task-id]`
 - 禁止添加 Co-Authored-By 行
-- 提交信息引用任务 ID: `fix(agents): implement X [task-id]`
+
+## 关键注意事项
+
+- **所有写操作用 POST**，不用 PUT/PATCH
+- **状态更新用 `/move`**，不用 `/update`（`/update` 不支持 `status` 字段）
+- **Worktree 用 git 手动创建**，不用 Kanban API
+
+## 参考
+
+- `kanban` — 任务管理 CLI 和 API 参考
+- `kanban-batch` — 批量并行执行
